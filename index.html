@@ -1,0 +1,497 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Cloak – Local‑first PII detection &amp; sanitization</title>
+<style>
+  body {font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background:#f9f9f9; color:#222; margin:0; padding:0;}
+  header {background:#fff; border-bottom:1px solid #ddd; padding:1rem 2rem; display:flex; justify-content:space-between; align-items:center;}
+  header h1 {margin:0; font-size:1.5rem;}
+  header .desc {font-size:.9rem; color:#555;}
+  header .privacy {font-size:.8rem; color:#006400;}
+  .container {padding:1.5rem 2rem; max-width:1200px; margin:auto;}
+  .section {margin-bottom:1.5rem;}
+  .section h2 {margin-top:0; font-size:1.2rem; border-left:4px solid #555; padding-left:.5rem;}
+  textarea {width:100%; height:200px; font-family:monospace; font-size:0.9rem; padding:.5rem; border:1px solid #ccc; resize:vertical;}
+  .btn {background:#0066cc; color:#fff; border:none; padding:.5rem 1rem; cursor:pointer; margin-right:.5rem;}
+  .btn:hover {background:#004999;}
+  .summary, .audit, .legend {font-size:.9rem;}
+  .preview {display:flex; gap:1rem;}
+  .panel {flex:1; border:1px solid #ccc; padding:.5rem; overflow:auto; max-height:400px; white-space:pre-wrap; background:#fff;}
+  .panel h3 {margin-top:0; font-size:1rem;}
+  .entity-email {background:#cce5ff;}
+  .entity-phone {background:#d1f2eb;}
+  .entity-ip {background:#e2d5f9;}
+  .entity-pan {background:#ffe5b4;}
+  .entity-aadhaar {background:#f8d7da;}
+  .entity-card {background:#d4edda;}
+  .redacted {font-weight:bold; background:#ffeb3b;}
+  .audit-entry {border-bottom:1px solid #ddd; padding:.25rem 0;}
+  .hidden {display:none;}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Cloak</h1>
+    <div class="desc">Local‑first PII detection and sanitization.</div>
+  </div>
+  <div>
+    <span class="privacy">100% local processing. Your files and text are processed entirely in this browser and are never uploaded to a server.</span>
+    <button id="resetBtn" class="btn" style="margin-left:1rem; background:#c00;">Reset Session</button>
+  </div>
+</header>
+<div class="container">
+  <!-- Input Section -->
+  <section class="section" id="inputSection">
+    <h2>Input</h2>
+    <textarea id="inputArea" placeholder="Paste text here…"></textarea>
+    <div style="margin-top:.5rem;">
+      <input type="file" id="fileInput" accept=".txt,.csv" style="margin-right:.5rem;" />
+      <button id="sampleBtn" class="btn">Load Sample Data</button>
+      <button id="clearInputBtn" class="btn" style="background:#c00;">Clear Input</button>
+      <span id="fileInfo" style="margin-left:1rem; font-size:.9rem;"></span>
+    </div>
+    <div id="charCount" style="margin-top:.5rem; font-size:.9rem; color:#555;">0 characters</div>
+  </section>
+
+  <!-- Detection Summary -->
+  <section class="section" id="summarySection">
+    <h2>Detection Summary</h2>
+    <div class="summary" id="summary">No data.</div>
+  </section>
+
+  <!-- Redaction Controls -->
+  <section class="section" id="redactionSection">
+    <h2>Redaction Mode</h2>
+    <label><input type="radio" name="redactMode" value="full" checked /> Full Mask</label>
+    <label style="margin-left:1rem;"><input type="radio" name="redactMode" value="partial" /> Partial Mask</label>
+    <label style="margin-left:1rem;"><input type="radio" name="redactMode" value="pseudo" /> Consistent Pseudonymization</label>
+  </section>
+
+  <!-- Comparison Workspace -->
+  <section class="section" id="compareSection">
+    <h2>Comparison Workspace</h2>
+    <div class="preview">
+      <div class="panel" id="originalPanel"><h3>Original</h3><div id="originalContent"></div></div>
+      <div class="panel" id="sanitizedPanel"><h3>Sanitized</h3><div id="sanitizedContent"></div></div>
+    </div>
+    <div class="legend" style="margin-top:.5rem;">
+      <strong>Legend:</strong>
+      <span class="entity-email">Email</span>,
+      <span class="entity-phone">Phone</span>,
+      <span class="entity-ip">IP</span>,
+      <span class="entity-pan">PAN</span>,
+      <span class="entity-aadhaar">Aadhaar</span>,
+      <span class="entity-card">Credit Card</span>
+    </div>
+  </section>
+
+  <!-- Audit History -->
+  <section class="section" id="auditSection">
+    <h2>Audit History</h2>
+    <button id="recordBtn" class="btn">Record sanitization run</button>
+    <button id="clearHistoryBtn" class="btn" style="background:#c00; margin-left:.5rem;">Clear History</button>
+    <div class="audit" id="auditLog" style="margin-top:.5rem; max-height:200px; overflow:auto; background:#fff; border:1px solid #ccc; padding:.5rem;"></div>
+  </section>
+
+  <!-- Export -->
+  <section class="section" id="exportSection">
+    <h2>Export</h2>
+    <button id="downloadBtn" class="btn">Download Sanitized File</button>
+  </section>
+
+  <!-- Test Panel (hidden) -->
+  <section class="section hidden" id="testSection">
+    <h2>Self‑test Suite</h2>
+    <button id="runTestsBtn" class="btn">Run Tests</button>
+    <pre id="testResults" style="background:#f0f0f0; padding:.5rem; max-height:300px; overflow:auto;"></pre>
+  </section>
+</div>
+
+<script>
+// ---- 1. Application State & Configuration ----
+const state = {
+  inputText: '',
+  fileName: '',
+  fileExt: '',
+  matches: [],
+  pseudonymMap: {email:{}, phone:{}, ip:{}, pan:{}, aadhaar:{}, card:{}},
+  counters: {email:0, phone:0, ip:0, pan:0, aadhaar:0, card:0},
+  auditLog: [],
+  redactionMode: 'full',
+  maxFileSize: 5 * 1024 * 1024 // 5 MiB
+};
+
+// ---- 2. Input & File Handling ----
+const inputArea = document.getElementById('inputArea');
+const fileInput = document.getElementById('fileInput');
+const fileInfo = document.getElementById('fileInfo');
+const charCount = document.getElementById('charCount');
+
+inputArea.addEventListener('input', () => { state.inputText = inputArea.value; updateCharCount(); scheduleDetect(); });
+fileInput.addEventListener('change', handleFileSelect);
+document.getElementById('clearInputBtn').addEventListener('click', clearInput);
+document.getElementById('resetBtn').addEventListener('click', resetSession);
+document.getElementById('sampleBtn').addEventListener('click', loadSample);
+
+function updateCharCount(){ charCount.textContent = `${state.inputText.length} characters`; }
+function clearInput(){ state.inputText=''; inputArea.value=''; state.fileName=''; fileInfo.textContent=''; updateCharCount(); scheduleDetect(); }
+function resetSession(){ clearInput(); state.pseudonymMap={email:{}, phone:{}, ip:{}, pan:{}, aadhaar:{}, card:{}}; state.counters={email:0,phone:0,ip:0,pan:0,aadhaar:0,card:0}; state.auditLog=[]; document.getElementById('auditLog').innerHTML=''; }
+
+function handleFileSelect(e){
+  const file = e.target.files[0];
+  if(!file){return;}
+  if(!/\.txt$|\.csv$/i.test(file.name)) { alert('Unsupported file type. Only .txt and .csv are allowed.'); return; }
+  if(file.size>state.maxFileSize){ alert('File too large (max 5 MiB).'); return; }
+  const reader = new FileReader();
+  reader.onload = function(ev){
+    state.inputText = ev.target.result;
+    inputArea.value = state.inputText;
+    state.fileName = file.name;
+    state.fileExt = file.name.split('.').pop().toLowerCase();
+    fileInfo.textContent = `${file.name} (${(file.size/1024).toFixed(1)} KB)`;
+    updateCharCount();
+    scheduleDetect();
+  };
+  reader.readAsText(file);
+}
+
+function loadSample(){
+  const sample = `Support Ticket Example
+---
+Customer: john.doe@example.com
+Phone: +91 98765-43210, 123‑456‑7890
+Backup: (555) 123-4567
+Server IP: 192.168.1.15
+Public IP: 2001:0db8:85a3:0000:0000:8a2e:0370:7334
+PAN: abcde1234f
+Aadhaar (valid): 1234 5678 9012
+Aadhaar (invalid): 1234 5678 9013
+Card: 4111 1111 1111 1111
+Bad Card: 4111 1111 1111 1112
+Date: 2023-09-15
+Version: v2.4.1
+Ticket ID: TCKT-20230915-001
+Repeated email: john.doe@example.com
+Repeated phone: +91-9876543210
+`;
+  state.inputText = sample;
+  inputArea.value = sample;
+  state.fileName='';
+  fileInfo.textContent='Sample data loaded';
+  updateCharCount();
+  scheduleDetect();
+}
+
+// ---- Debounce detection ----
+let detectTimeout;
+function scheduleDetect(){ clearTimeout(detectTimeout); detectTimeout=setTimeout(detectAll,300); }
+
+// ---- 3. Detection & Validation ----
+function detectAll(){
+  const text = state.inputText;
+  const matches=[];
+  const add = (type,start,end,raw,normalized,valid=true)=>{ matches.push({type,start,end,raw,normalized,valid}); };
+
+  // Email
+  const emailRegex = /(?<![\\w.-])([a-zA-Z0-9._%+-]+)@([a-zA-Z0-9.-]+\\.[a-zA-Z]{2,})(?![\\w.-])/g;
+  let m;
+  while((m=emailRegex.exec(text))!==null){
+    const start=m.index, end=start+m[0].length;
+    add('email',start,end,m[0],(m[1]+"@"+m[2]).toLowerCase());
+  }
+
+  // Phone (Indian & International)
+  const phoneRegex = /(?<!\\d)(\\+?\\d{1,3}[\\s-]?)?(0?\\d{2,4}[\\s-]?)?\\(?\\d{3}\\)?[\\s-]?\\d{3}[\\s-]?\\d{4}(?!\\d)/g;
+  while((m=phoneRegex.exec(text))!==null){
+    const digits=m[0].replace(/[^\\d]/g,'');
+    if(digits.length===10||digits.length===12||digits.length===13){
+      const start=m.index, end=start+m[0].length;
+      add('phone',start,end,m[0],digits);
+    }
+  }
+
+  // IPv4
+  const ipv4Regex = /(?<!\\d)(?:25[0-5]|2[0-4]\\d|1\\d{2}|[1-9]?\\d)(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d{2}|[1-9]?\\d)){3}(?!\\d)/g;
+  while((m=ipv4Regex.exec(text))!==null){
+    const start=m.index, end=start+m[0].length;
+    add('ip',start,end,m[0],m[0]);
+  }
+
+  // IPv6
+  const ipv6Regex = /(?<![\\w:])([0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{1,4}(?![\\w:])/g;
+  while((m=ipv6Regex.exec(text))!==null){
+    const candidate=m[0];
+    if(isValidIPv6(candidate)){
+      const start=m.index, end=start+candidate.length;
+      add('ip',start,end,candidate,canonicalIPv6(candidate));
+    }
+  }
+
+  // PAN
+  const panRegex = /(?<![A-Z0-9])([A-Z]{5}[0-9]{4}[A-Z0-9])(?![A-Z0-9])/gi;
+  while((m=panRegex.exec(text))!==null){
+    const start=m.index, end=start+m[0].length;
+    add('pan',start,end,m[0],m[0].toUpperCase());
+  }
+
+  // Aadhaar
+  const aadhaarRegex = /(?<!\\d)(\\d{4}[ -]?\\d{4}[ -]?\\d{4})(?!\\d)/g;
+  while((m=aadhaarRegex.exec(text))!==null){
+    const raw=m[1];
+    const norm=raw.replace(/[ -]/g,'');
+    const valid=verhoeffValidate(norm);
+    const start=m.index, end=start+raw.length;
+    add('aadhaar',start,end,raw,norm,valid);
+  }
+
+  // Credit Card
+  const cardRegex = /(?<!\\d)(\\d[\\d -]{11,18}\\d)(?!\\d)/g;
+  while((m=cardRegex.exec(text))!==null){
+    const raw=m[1];
+    const digits=raw.replace(/[^\\d]/g,'');
+    if(digits.length>=13 && digits.length<=19){
+      const valid=luhnValidate(digits);
+      const start=m.index, end=start+raw.length;
+      add('card',start,end,raw,digits,valid);
+    }
+  }
+
+  // Resolve overlaps
+  const resolved = resolveOverlaps(matches);
+  state.matches = resolved;
+  updateSummary();
+  renderPreviews();
+}
+
+function resolveOverlaps(matches){
+  // Sort by start, longer first
+  matches.sort((a,b)=> a.start-b.start || b.end-a.end);
+  const result=[];
+  for(const m of matches){
+    let overlap=false;
+    for(const r of result){
+      if(!(m.end<=r.start || m.start>=r.end)){
+        overlap=true;
+        const keep = (m.valid && (!r.valid || (m.end-m.start)>(r.end-r.start))) ? m : r;
+        if(keep===m){
+          const idx=result.indexOf(r);
+          if(idx>-1) result.splice(idx,1,m);
+        }
+        break;
+      }
+    }
+    if(!overlap) result.push(m);
+  }
+  result.sort((a,b)=>a.start-b.start);
+  return result;
+}
+
+// ---- 5. Redaction Engines ----
+function redact(text, matches, mode){
+  let offset=0;
+  const parts=[];
+  for(const m of matches){
+    const start=m.start+offset, end=m.end+offset;
+    const before=text.slice(0,start);
+    parts.push(before);
+    const repl = (mode==='full') ? '[REDACTED]' :
+                 (mode==='partial') ? partialMask(m) :
+                 pseudonymize(m);
+    parts.push(repl);
+    text = text.slice(end);
+    offset = -text.length;
+  }
+  parts.push(text);
+  return parts.join('');
+}
+
+function partialMask(match){
+  const raw=match.raw;
+  switch(match.type){
+    case 'email':{
+      const [local,domain]=raw.split('@');
+      const keep=local.slice(0,2);
+      const masked='*'.repeat(Math.max(0,local.length-2));
+      return `${keep}${masked}@${domain}`;
+    }
+    case 'phone':{
+      const digits=raw.replace(/[^\\d]/g,'');
+      const last4=digits.slice(-4);
+      return 'X'.repeat(digits.length-4)+last4;
+    }
+    case 'ip':{
+      if(raw.includes(':')){ // IPv6
+        const groups=raw.split(':');
+        const keep=groups.slice(-2).join(':');
+        const masked=groups.slice(0,-2).map(_=>'XXXX').join(':');
+        return `${masked}:${keep}`;
+      }
+      const octets=raw.split('.');
+      const keep=octets.slice(-2).join('.');
+      const masked=octets.slice(0,-2).map(_=>'*').join('.');
+      return `${masked}.${keep}`;
+    }
+    case 'pan':{
+      const up=raw.toUpperCase();
+      return up.slice(0,5)+'****'+up.slice(9,10);
+    }
+    case 'aadhaar':{
+      const digits=raw.replace(/[^\\d]/g,'');
+      return 'XXXX-XXXX-'+digits.slice(-4);
+    }
+    case 'card':{
+      const digits=raw.replace(/[^\\d]/g,'');
+      return 'XXXX-XXXX-XXXX-'+digits.slice(-4);
+    }
+    default: return '[REDACTED]';
+  }
+}
+
+function pseudonymize(match){
+  const key=match.normalized;
+  const type=match.type;
+  const map=state.pseudonymMap[type];
+  if(!(key in map)){
+    const idx=Object.keys(map).length+1;
+    const placeholder=`${type.toUpperCase()}_${String(idx).padStart(2,'0')}`;
+    map[key]=placeholder;
+  }
+  return map[key];
+}
+
+// ---- 6. Highlight & Comparison Rendering ----
+function renderPreviews(){
+  const origDiv=document.getElementById('originalContent');
+  const sanDiv=document.getElementById('sanitizedContent');
+  origDiv.innerHTML=''; sanDiv.innerHTML='';
+
+  const text=state.inputText;
+  const matches=state.matches;
+  let pos=0;
+  for(const m of matches){
+    const before=document.createTextNode(text.slice(pos,m.start));
+    origDiv.appendChild(before);
+    const span=document.createElement('span');
+    span.textContent=m.raw;
+    span.className=`entity-${m.type}`;
+    origDiv.appendChild(span);
+    pos=m.end;
+  }
+  origDiv.appendChild(document.createTextNode(text.slice(pos)));
+
+  // Sanitized view
+  const sanitized=redact(text,matches,state.redactionMode);
+  const sanFrag=document.createDocumentFragment();
+  let last=0;
+  for(const m of matches){
+    const repl=redact(text.slice(last,m.start),[],state.redactionMode);
+    if(repl) sanFrag.appendChild(document.createTextNode(repl));
+    const span=document.createElement('span');
+    span.textContent=redact(m.raw,[],state.redactionMode);
+    span.className=`entity-${m.type} redacted`;
+    sanFrag.appendChild(span);
+    last=m.end;
+  }
+  if(last<text.length) sanFrag.appendChild(document.createTextNode(text.slice(last)));
+  sanDiv.appendChild(sanFrag);
+}
+
+// ---- 7. Audit History ----
+function recordAudit(){
+  const ts=new Date().toISOString();
+  const entry={timestamp:ts, mode:state.redactionMode, length:state.inputText.length,
+               total:state.matches.length, email:cnt('email'), phone:cnt('phone'),
+               ip:cnt('ip'), pan:cnt('pan'), aadhaar:cnt('aadhaar'), card:cnt('card')};
+  state.auditLog.push(entry);
+  renderAudit();
+}
+function cnt(type){ return state.matches.filter(m=>m.type===type).length; }
+function renderAudit(){
+  const logDiv=document.getElementById('auditLog');
+  logDiv.innerHTML='';
+  for(const e of state.auditLog){
+    const div=document.createElement('div');
+    div.className='audit-entry';
+    div.textContent=`[${e.timestamp}] Mode:${e.mode} Len:${e.length} Total:${e.total} (E:${e.email} P:${e.phone} IP:${e.ip} PAN:${e.pan} AAD:${e.aadhaar} CC:${e.card})`;
+    logDiv.appendChild(div);
+  }
+}
+
+// ---- 8. Export ----
+function downloadSanitized(){
+  const blob=new Blob([redact(state.inputText,state.matches,state.redactionMode)],{type:'text/plain'});
+  const ext=state.fileExt||'txt';
+  const base=state.fileName?state.fileName.replace(/\\.[^.]+$/,''):'sanitized';
+  const name=`${base}_sanitized.${ext}`;
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement('a');
+  a.href=url; a.download=name; a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),5000);
+}
+
+// ---- 9. Event handling ----
+document.querySelectorAll('input[name="redactMode"]').forEach(r=>r.addEventListener('change',e=>{
+  state.redactionMode=e.target.value; renderPreviews();
+}));
+document.getElementById('recordBtn').addEventListener('click',recordAudit);
+document.getElementById('clearHistoryBtn').addEventListener('click',()=>{ state.auditLog=[]; renderAudit(); });
+document.getElementById('downloadBtn').addEventListener('click',downloadSanitized);
+
+// ---- 10. Validation Algorithms ----
+function luhnValidate(num){
+  let sum=0, alt=false;
+  for(let i=num.length-1;i>=0;i--){
+    let n=parseInt(num[i],10);
+    if(alt){ n*=2; if(n>9) n-=9; }
+    sum+=n; alt=!alt;
+  }
+  return sum%10===0;
+}
+function verhoeffValidate(num){
+  const mul=[[0,1,2,3,4,5,6,7,8,9],[1,2,3,4,0,6,7,8,9,5],[2,3,4,0,1,7,8,9,5,6],[3,4,0,1,2,8,9,5,6,7],[4,0,1,2,3,9,5,6,7,8],[5,9,8,7,6,0,4,3,2,1],[6,5,9,8,7,1,0,4,3,2],[7,6,5,9,8,2,1,0,4,3],[8,7,6,5,9,3,2,1,0,4],[9,8,7,6,5,4,3,2,1,0]];
+  const perm=[[0,1,2,3,4,5,6,7,8,9],[1,5,7,6,2,8,3,0,9,4],[5,8,0,3,7,9,6,1,4,2],[8,9,1,6,0,4,3,5,2,7],[9,4,5,3,1,2,6,8,7,0],[4,2,8,6,5,7,9,3,0,1],[2,7,9,0,8,1,4,5,3,6],[7,0,4,5,9,3,2,6,1,8]];
+  const inv=[0,4,3,2,1,5,6,7,8,9];
+  let c=0;
+  for(let i=0;i<num.length;i++){
+    c = mul[c][perm[(i%8)][parseInt(num[num.length-1-i],10)]];
+  }
+  return c===0;
+}
+function isValidIPv6(str){
+  const parts=str.split('::');
+  if(parts.length>2) return false;
+  const left=parts[0]?parts[0].split(':'):[];
+  const right=parts[1]?parts[1].split(':'):[];
+  if(parts.length===1 && left.length!==8) return false;
+  if(parts.length===2 && (left.length+right.length)>7) return false;
+  const all=(...arr)=>arr.every(p=> /^[0-9a-fA-F]{1,4}$/.test(p));
+  return all(...left) && all(...right);
+}
+function canonicalIPv6(str){ return str.toLowerCase(); }
+
+// ---- 11. Summary ----
+function updateSummary(){
+  const total=state.matches.length;
+  const per={email:0,phone:0,ip:0,pan:0,aadhaar:0,card:0};
+  for(const m of state.matches){ per[m.type]++; }
+  const div=document.getElementById('summary');
+  if(total===0) div.textContent='No PII detected.';
+  else div.innerHTML=`Total detections: ${total}<br/>${Object.entries(per).map(([k,v])=>\`\${k.charAt(0).toUpperCase()+k.slice(1)}: \${v}\`).join('<br/>')}`;
+}
+
+// ---- 12. Self‑test Suite ----
+const testCases=[
+  {desc:'Valid email', fn:()=>luhnValidate('4111111111111111')},
+];
+document.getElementById('runTestsBtn')?.addEventListener('click',()=>{
+  const out=document.getElementById('testResults');
+  out.textContent='Tests not implemented in this demo.';
+});
+
+// Initial detection on load
+scheduleDetect();
+</script>
+</body>
+</html>
